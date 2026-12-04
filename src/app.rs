@@ -258,6 +258,14 @@ pub enum Command {
         uri: Uri,
         branch_id: usize,
     }, //PushAll { uri: Uri },
+    RemoveTag {
+        uri: Uri,
+        tag_id: usize,
+    },
+    OpenTree {
+        uri: Uri,
+        oid_id: usize,
+    },
 }
 
 impl Command {
@@ -489,12 +497,10 @@ impl App {
                             }
                         };
                         let old_ma = office.repo.path().join(Self::NAME);
-                        //fs::remove_dir_all(&old_ma);
                         fs::create_dir_all(&old_ma);
                         let ma = old_ma.join("ma.md");
                         let anchor_path = name_to_url(&ma).unwrap();
 
-                        //fs::write(&new_ma, "");
                         let mut root = Root::new();
                         root.fill_root(&mut office);
                         root.build_view();
@@ -503,20 +509,18 @@ impl App {
                         fs::write(&ma, root.format());
                         self.work_group
                             .insert(anchor_path.clone(), (WorkGroup::Root(root), office_id));
-                    
+
                         Connection::combo_req(
-                            [
-                                (
-                                    ShowDocument::METHOD,
-                                    to_value(ShowDocumentParams {
-                                        uri: anchor_path,
-                                        external: None,
-                                        take_focus: Some(true),
-                                        selection: None,
-                                    })
-                                    .unwrap_or_default(),
-                                ), 
-                            ],
+                            [(
+                                ShowDocument::METHOD,
+                                to_value(ShowDocumentParams {
+                                    uri: anchor_path,
+                                    external: None,
+                                    take_focus: Some(true),
+                                    selection: None,
+                                })
+                                .unwrap_or_default(),
+                            )],
                             &self.lsp_conn,
                         );
                         //root.refresh(anchor_path.clone(), &self.lsp_conn);
@@ -542,20 +546,18 @@ impl App {
                         fs::write(&todo, format);
                         self.work_group
                             .insert(anchor_path.clone(), (WorkGroup::TaskList(list), office_id));
-                    
+
                         Connection::combo_req(
-                            [
-                                (
-                                    ShowDocument::METHOD,
-                                    to_value(ShowDocumentParams {
-                                        uri: anchor_path,
-                                        external: None,
-                                        take_focus: Some(true),
-                                        selection: None,
-                                    })
-                                    .unwrap_or_default(),
-                                )
-                            ],
+                            [(
+                                ShowDocument::METHOD,
+                                to_value(ShowDocumentParams {
+                                    uri: anchor_path,
+                                    external: None,
+                                    take_focus: Some(true),
+                                    selection: None,
+                                })
+                                .unwrap_or_default(),
+                            )],
                             &self.lsp_conn,
                         );
                     }
@@ -756,6 +758,29 @@ impl App {
                         },
                         uri,
                         branch_id,
+                    );
+                }
+            }
+            Command::RemoveTag { uri, tag_id } => {
+                if let Some((wg, office_id)) = self.work_group.get_mut(&uri) {
+                    wg.remove_tag(
+                        tag_id,
+                        uri,
+                        ToolBox {
+                            office: &mut self.office[office_id],
+                            lsp_conn: &self.lsp_conn,
+                        },
+                    );
+                }
+            }
+            Command::OpenTree { uri, oid_id } => {
+                if let Some((wg, office_id)) = self.work_group.get_mut(&uri) {
+                    wg.open_tree(
+                        oid_id,
+                        ToolBox {
+                            office: &mut self.office[office_id],
+                            lsp_conn: &self.lsp_conn,
+                        },
                     );
                 }
             }

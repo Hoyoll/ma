@@ -209,9 +209,6 @@ impl WorkGroup {
 
     pub fn did_close(&mut self, toolbox: ToolBox, params: DidCloseTextDocumentParams) {
         match self {
-            WorkGroup::Root(root) => (),
-            WorkGroup::Diff(diff) => (),
-            WorkGroup::MergeConflict(merge_conflict) => (),
             WorkGroup::DiffIndex(diff_index) => {
                 toolbox.office.hunk_filter.clear();
                 toolbox
@@ -220,8 +217,7 @@ impl WorkGroup {
                         key: params.text_document.uri,
                     }));
             }
-            WorkGroup::TaskList(todo_list) => (),
-            WorkGroup::BranchList(branch_list) => (),
+            _ => (),
         }
     }
 }
@@ -258,6 +254,9 @@ impl WorkGroup {
             WorkGroup::TaskList(tl) => {
                 tl.goto_definition(toolbox, id, params);
             }
+            WorkGroup::TreeIndex(ti) => {
+                ti.goto_definition(toolbox, params, id);
+            }
             _ => (),
         }
     }
@@ -268,7 +267,9 @@ impl WorkGroup {
             WorkGroup::Root(root) => {
                 root.code_action(toolbox.office, params, &mut ret);
             }
-            WorkGroup::Diff(diff) => (),
+            WorkGroup::BranchList(bl) => {
+                bl.code_action(toolbox.office, params, &mut ret);
+            }
 
             _ => (),
         }
@@ -339,6 +340,9 @@ impl WorkGroup {
             WorkGroup::TaskList(tl) => {
                 tl.semantic_token(&mut data);
             }
+            WorkGroup::TreeIndex(ti) => {
+                ti.semantic_token(&mut data);
+            }
             _ => (),
         }
         let st = SemanticTokensResult::Tokens(SemanticTokens {
@@ -368,8 +372,10 @@ pub enum WorkGroup {
     MergeConflict(MergeConflict),
     DiffIndex(DiffIndex),
     TaskList(TodoList),
-    BranchList(BranchList), //BranchInfo(BranchInfo)
-                            //TagInfo(TagInfo)
+    BranchList(BranchList),
+    TreeIndex(TreeIndex),
+    //BranchInfo(BranchInfo)
+    //TagInfo(TagInfo)
 }
 
 pub struct Root {
@@ -382,6 +388,7 @@ pub struct Root {
     commits: Container<Oid>,
     view: Container<RootView>,
     mode: RootMode,
+    //url: Uri,
 }
 
 pub struct Branch {
@@ -1199,6 +1206,15 @@ impl Root {
                             .into(),
                         }));
                     }
+                    ret.push(CodeActionOrCommand::Command(Command {
+                        title: format!("Delete {tag}"),
+                        command: MaAction::COMMAND.into(),
+                        arguments: app::Command::RemoveTag {
+                            uri: params.text_document.uri,
+                            tag_id: *member,
+                        }
+                        .into(),
+                    }));
                 }
                 RootView::StatusLabel => {
                     ret.push(CodeActionOrCommand::Command(Command {
@@ -1267,8 +1283,18 @@ impl Root {
                         title: "Add tag".into(),
                         command: MaAction::COMMAND.into(),
                         arguments: app::Command::ChangeRootMode {
-                            uri: params.text_document.uri,
+                            uri: params.text_document.uri.clone(),
                             mode: RootMode::TagInput { oid: *member },
+                        }
+                        .into(),
+                    }));
+
+                    ret.push(CodeActionOrCommand::Command(Command {
+                        title: "Open snapshot".into(),
+                        command: MaAction::COMMAND.into(),
+                        arguments: app::Command::OpenTree {
+                            uri: params.text_document.uri,
+                            oid_id: *member,
                         }
                         .into(),
                     }));
@@ -1637,6 +1663,70 @@ impl WorkGroup {
             _ => (),
         }
     }
+
+    pub fn remove_tag(&mut self, tag_id: usize, uri: Uri, toolbox: ToolBox) {
+        match self {
+            WorkGroup::Root(root) => {
+                let tag = &root.tag[tag_id];
+                if let Err(tag_delete) = toolbox.office.repo.tag_delete(tag) {
+                    eprintln!("{}", tag_delete.to_string());
+                    return;
+                }
+                toolbox.lsp_conn.send(Kind::Other(MaAction::Command {
+                    command: app::Command::Reload { uri },
+                }));
+            }
+            _ => (),
+        }
+    }
+
+    pub fn open_tree(&mut self, oid_id: usize, toolbox: ToolBox) {
+        let oid = match self {
+            WorkGroup::Root(root) => root.commits[oid_id],
+            WorkGroup::BranchList(branch) => branch.commit[oid_id],
+            _ => return,
+        };
+
+        let ti = match TreeIndex::new(oid, &toolbox.office) {
+            Some(ti) => ti,
+            None => return,
+        };
+        let location = toolbox
+            .office
+            .repo
+            .path()
+            .to_path_buf()
+            .join(App::NAME)
+            .join(oid.to_string())
+            .join(TreeIndex::NAME);
+        //eprintln!("{location}");
+        fs::create_dir_all(&location.parent().unwrap());
+        if let Err(e) = fs::write(&location, ti.format()) {
+            eprintln!("{}", e.to_string());
+        }
+        let url = name_to_url(&location).unwrap();
+        toolbox
+            .lsp_conn
+            .send(Kind::Other(MaAction::RegisterWorkgroup {
+                key: url.clone(),
+                workgroup: WorkGroup::TreeIndex(ti),
+                office_id: toolbox.office.o_id,
+            }));
+        Connection::combo_req(
+            [(
+                ShowDocument::METHOD,
+                to_value(ShowDocumentParams {
+                    uri: url,
+                    external: None,
+                    take_focus: Some(true),
+                    selection: None,
+                })
+                .unwrap(),
+            )],
+            toolbox.lsp_conn,
+        );
+        //toolbox.lsp_conn.send(K))
+    }
 }
 
 pub struct Diff {
@@ -1661,7 +1751,7 @@ pub enum DiffView {
     },
     MessageLine(Length),
     OldFile {
-        from_file: usize
+        from_file: usize,
     },
     //    old: Option<PathBuf>,
     //},
@@ -1686,7 +1776,7 @@ pub enum DiffView {
     OldLine {
         //content: Length,
         line: u32,
-        from_diff_file: usize
+        from_diff_file: usize,
     },
 }
 
@@ -1831,7 +1921,7 @@ impl Diff {
         let mut hunk_id = (0u32, 0u32);
         let mut new_line = 0u32;
         let mut old_line = 0u32;
-        
+
         diff.print(git2::DiffFormat::Patch, |delta, hunk, line| {
             let new_file = delta.new_file();
             let old_file = delta.old_file();
@@ -1852,7 +1942,7 @@ impl Diff {
                     }
                     (Some(old), None) => {
                         from_file = diff_file.add(old.to_path_buf());
-                        view.push(DiffView::OldFile {from_file});
+                        view.push(DiffView::OldFile { from_file });
                         view.push(DiffView::LineBreak);
                         let content = format!("--- {}\n+++ /dev/null\n", old.to_string_lossy());
                         format.push_str(&content);
@@ -1860,7 +1950,7 @@ impl Diff {
                     (Some(old), Some(new)) => {
                         from_file = diff_file.add(new.to_path_buf());
 
-                        view.push(DiffView::OldFile {from_file});
+                        view.push(DiffView::OldFile { from_file });
                         view.push(DiffView::NewFile { from_file });
                         let content = format!(
                             "--- {}\n+++ {}\n",
@@ -1894,7 +1984,6 @@ impl Diff {
                 }
                 Some(_) => match line.origin() {
                     ' ' => {
-                        
                         view.push(DiffView::HunkLine {
                             from_diff_file: from_file,
                             line: new_line,
@@ -1922,8 +2011,7 @@ impl Diff {
                     '-' => {
                         view.push(DiffView::OldLine {
                             from_diff_file: from_file,
-                            line: old_line
-                            //content: line.content().len(),
+                            line: old_line, //content: line.content().len(),
                         });
                         format.push_str(&format!(
                             "{} {}",
@@ -1965,7 +2053,7 @@ impl Diff {
                 DiffView::Author { username, email } => (),
                 DiffView::Date { date } => (),
                 DiffView::MessageLine(_) => (),
-                DiffView::OldFile{..} => (),
+                DiffView::OldFile { .. } => (),
                 DiffView::NewFile { from_file } => (),
                 DiffView::HunkHeader { from_file, length } => {
                     ret.push(create_inlay_hint(
@@ -1980,7 +2068,10 @@ impl Diff {
                     from_diff_file,
                     line,
                 } => (),
-                DiffView::OldLine { from_diff_file, line } => (),
+                DiffView::OldLine {
+                    from_diff_file,
+                    line,
+                } => (),
             }
         }
     }
@@ -1995,7 +2086,7 @@ impl Diff {
             DiffView::Author { username, email } => (),
             DiffView::Date { date } => (),
             DiffView::MessageLine(_) => (),
-            DiffView::OldFile{from_file} => {
+            DiffView::OldFile { from_file } => {
                 let old_file = match Self::build_old_file(
                     toolbox.office,
                     &self.diff_file[from_file],
@@ -2004,8 +2095,8 @@ impl Diff {
                     Some(old_file) => old_file,
                     None => return,
                 };
-                let location =
-                    Self::build_commit_dir(toolbox.office, self.parent_oid).join(&self.diff_file[from_file]);
+                let location = Self::build_commit_dir(toolbox.office, self.parent_oid)
+                    .join(&self.diff_file[from_file]);
                 fs::create_dir_all(location.parent().unwrap());
                 fs::write(&location, old_file);
                 let response = GotoDefinitionResponse::Scalar(Location::new(
@@ -2080,8 +2171,10 @@ impl Diff {
                     .into(),
                 ));
             }
-            DiffView::OldLine { from_diff_file, line } => {
-                
+            DiffView::OldLine {
+                from_diff_file,
+                line,
+            } => {
                 let path = &self.diff_file[from_diff_file];
                 let content = match Self::build_old_file(toolbox.office, path, self.parent_oid) {
                     Some(content) => content,
@@ -2102,7 +2195,7 @@ impl Diff {
                     }
                     .into(),
                 ));
-            },
+            }
         }
     }
 }
@@ -2918,6 +3011,138 @@ impl BranchList {
             }
         }
     }
+
+    fn code_action(&self, office: &Office, params: CodeActionParams, ret: &mut CodeActionResponse) {
+        let line = params.range.start.line as usize;
+        match &self.view[line] {
+            BranchView::LineBreak => (),
+            BranchView::Header => (),
+            BranchView::CommitHeader {
+                oid,
+                commiter,
+                email,
+                date,
+            } => {
+                ret.push(CodeActionOrCommand::Command(Command {
+                    title: "Open snapshot".into(),
+                    command: MaAction::COMMAND.into(),
+                    arguments: app::Command::OpenTree {
+                        uri: params.text_document.uri,
+                        oid_id: *oid,
+                    }
+                    .into(),
+                }));
+            }
+            BranchView::MessageLine { from_oid, length } => (),
+        }
+    }
+}
+
+pub struct TreeIndex {
+    oid: Oid,
+    path: Container<PathBuf>,
+    //view: Container<()>
+}
+
+impl TreeIndex {
+    pub const NAME: &str = "tree.md";
+
+    fn new(oid: Oid, office: &Office) -> Option<Self> {
+        let commit = match office.repo.find_commit(oid) {
+            Ok(commit) => commit,
+            Err(_) => return None,
+        };
+        let mut path = Container::new();
+        let tree = commit.tree().unwrap();
+        tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
+            if entry.kind() == Some(git2::ObjectType::Blob) {
+                let p = format!("{}{}", root, entry.name().unwrap());
+                path.push(PathBuf::from(p));
+            }
+            0
+        });
+        Some(Self { oid, path })
+    }
+
+    fn format(&self) -> String {
+        let mut format = String::new();
+        for path in self.path.inner() {
+            format.push_str(&format!("{}\n", path.to_string_lossy()));
+        }
+        //eprintln!("{format}");
+        format
+    }
+}
+
+impl TreeIndex {
+    fn goto_definition(&self, toolbox: ToolBox, params: GotoDefinitionParams, id: RequestId) {
+        let path = match self
+            .path
+            .get(params.text_document_position_params.position.line as usize)
+        {
+            Some(path) => path,
+            None => return,
+        };
+        let content = match Diff::build_old_file(toolbox.office, path, self.oid) {
+            Some(content) => content,
+            None => return,
+        };
+        let location = toolbox
+            .office
+            .repo
+            .path()
+            .join(App::NAME)
+            .join(self.oid.to_string())
+            .join(path);
+        fs::create_dir_all(location.parent().unwrap());
+        fs::write(&location, content);
+
+        let response = GotoDefinitionResponse::Scalar(Location::new(
+            name_to_url(&location).unwrap(),
+            Range {
+                start: Position::new(0, 0),
+                ..Default::default()
+            },
+        ));
+        toolbox.lsp_conn.send(Kind::Main(
+            Response {
+                id,
+                response_result: Ok(to_value(response).unwrap()),
+            }
+            .into(),
+        ));
+        //toolbox.lsp_conn.send(Kind::Main(()))
+    }
+
+    fn semantic_token(&self, ret: &mut Vec<SemanticToken>) {
+        let mut current_line_token = 0u32;
+        let mut prev_line_token = 0u32;
+        for (line,path ) in self.path.inner().iter().enumerate() {
+            current_line_token = line as u32;
+            let delta = current_line_token - prev_line_token;         
+            ret.push(create_semantic_token(delta, 0u32, path.to_string_lossy().len() as u32, SemanticTokenList::TYPE));
+            //let mut current_char_token = 0u32;
+            //let mut prev_char_token = 0u32; 
+            //let mut iter = path.iter().peekable();
+            //let mut delta_start = 0u32;
+            //let prev_len = 0u32;
+            //while let Some(shard) = iter.next() {
+            //    let length = shard.len() as u32;
+            //    if !iter.peek().is_none() {
+            //        ret.push(create_semantic_token(delta, delta_start, length, SemanticTokenList::FUNCTION));
+            //        delta_start += length;
+            //        //prev_len = length;
+            //        //delta_start += 1;
+            //        //ret.push(create_semantic_token(delta, delta_start, 1u32, SemanticTokenList::KEYWORD));
+            //        //delta_start += 1;    
+            //    } else {
+            //        ret.push(create_semantic_token(delta, delta_start, length, SemanticTokenList::TYPE));
+            //    }
+                //prev_char_token = current_char_token;
+            //}
+            prev_line_token = current_line_token;
+        }
+    }
 }
 
 pub struct TodoList {
@@ -3205,6 +3430,11 @@ impl TodoList {
 pub struct Todo {
     path: PathBuf,
     lines: Container<LineKind>,
+}
+
+struct TodoBuilder {
+    path: PathBuf,
+    path_id: usize,
 }
 
 pub enum LineKind {
