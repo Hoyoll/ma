@@ -1,23 +1,22 @@
 use crossbeam::channel::Sender;
 use git2::{
-    ApplyOptions, BranchType, Commit, Delta, Index, IndexAddOption, MergeAnalysis, Oid,
-    PackBuilderStage, PushOptions, RemoteCallbacks, Repository, Sort, Status, StatusOptions,
+    ApplyOptions, BranchType, Commit, Index, IndexAddOption, MergeAnalysis, Oid, PackBuilderStage,
+    PushOptions, RemoteCallbacks, Repository, Sort, Status, StatusOptions,
 };
 use grep::{
     regex::RegexMatcher,
-    searcher::{BinaryDetection, SearcherBuilder, Sink},
+    searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink},
 };
 use lsp_server::{Message, RequestId, Response};
 use lsp_types::{
-    CodeActionOrCommand, CodeActionParams, CodeActionResponse, Command, Diagnostic,
-    DidOpenTextDocumentParams, DidSaveTextDocumentParams, GotoDefinitionParams,
-    GotoDefinitionResponse, HoverParams, InlayHint, InlayHintParams, Location, Position, Range,
-    SemanticToken, SemanticTokens, SemanticTokensParams, SemanticTokensResult, ShowDocumentParams,
-    TextDocumentPositionParams, Uri,
-    notification::PublishDiagnostics,
+    ApplyWorkspaceEditParams, CodeActionOrCommand, CodeActionParams, CodeActionResponse, Command,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    GotoDefinitionParams, GotoDefinitionResponse, HoverParams, InlayHint, InlayHintParams,
+    Location, Position, Range, SemanticToken, SemanticTokens, SemanticTokensParams,
+    SemanticTokensResult, ShowDocumentParams, TextDocumentPositionParams, TextEdit, Uri,
+    WorkspaceEdit,
     request::{
-        DocumentDiagnosticRequest, InlayHintRefreshRequest, Request, SemanticTokensRefresh,
-        ShowDocument,
+        ApplyWorkspaceEdit, InlayHintRefreshRequest, Request, SemanticTokensRefresh, ShowDocument,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -26,16 +25,15 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     fs,
-    io::{self, BufRead},
+    io::{self},
     path::{Path, PathBuf},
     process,
-    str::FromStr,
     thread::spawn,
 };
 
 use crate::{
-    app::{self, App, GitPush, HunkFilter, HunkId, MaAction, Office, Progress, SemanticTokenList},
-    lsp::Kind,
+    app::{self, App, GitPush, HunkFilter, HunkId, MaAction, Office, SemanticTokenList},
+    lsp::{Connection, Kind},
     util::{self, Container, create_inlay_hint, create_semantic_token, name_to_url},
 };
 
@@ -43,10 +41,8 @@ impl WorkGroup {
     pub fn did_save(&mut self, toolbox: ToolBox, params: DidSaveTextDocumentParams) {
         match self {
             WorkGroup::Root(root) => match &mut root.mode {
-                RootMode::Dashboard => (),
+                RootMode::Dashboard(_) => (),
                 RootMode::CommitInput => {
-                    //ApplyOptions::new()
-                    //toolbox.office.repo.apply_to_tree(tree, diff, options)
                     let author = toolbox.office.repo.author_from_env().unwrap();
                     let committer = toolbox.office.repo.committer_from_env().unwrap();
                     let mut index = toolbox.office.repo.index().unwrap();
@@ -135,7 +131,7 @@ impl WorkGroup {
                         toolbox.lsp_conn.send(Kind::Other(
                             app::Command::ChangeRootMode {
                                 uri: params.text_document.uri,
-                                mode: RootMode::Dashboard,
+                                mode: RootMode::Dashboard(true),
                             }
                             .into(),
                         ));
@@ -166,11 +162,36 @@ impl WorkGroup {
                         toolbox.lsp_conn.send(Kind::Other(MaAction::Command {
                             command: app::Command::ChangeRootMode {
                                 uri: params.text_document.uri,
-                                mode: RootMode::Dashboard,
+                                mode: RootMode::Dashboard(true),
                             },
                         }));
                     }
                 }
+                RootMode::RemoteInput => {
+                    let input = match params.text {
+                        Some(text) => text,
+                        None => return,
+                    };
+                    let mut line = input.lines();
+                    let name = match line.next() {
+                        Some(name) => name,
+                        None => return,
+                    };
+                    let url = match line.next() {
+                        Some(url) => url,
+                        None => return,
+                    };
+                    if let Err(e) = toolbox.office.repo.remote(name, url) {
+                        return eprintln!("{}", e.to_string());
+                    }
+                    toolbox.lsp_conn.send(Kind::Other(MaAction::Command {
+                        command: app::Command::ChangeRootMode {
+                            uri: params.text_document.uri,
+                            mode: RootMode::Dashboard(true),
+                        },
+                    }));
+                }
+                RootMode::BranchInput => todo!(),
             },
             WorkGroup::TaskList(tl) => {
                 let format = tl.rebuild();
@@ -188,6 +209,20 @@ impl WorkGroup {
     }
 
     pub fn did_open(&mut self, toolbox: ToolBox, params: DidOpenTextDocumentParams) {}
+
+    pub fn did_close(&mut self, toolbox: ToolBox, params: DidCloseTextDocumentParams) {
+        match self {
+            WorkGroup::DiffIndex(diff_index) => {
+                toolbox.office.hunk_filter.clear();
+                toolbox
+                    .lsp_conn
+                    .send(Kind::Other(MaAction::DeleteWorkgroup {
+                        key: params.text_document.uri,
+                    }));
+            }
+            _ => (),
+        }
+    }
 }
 
 impl WorkGroup {
@@ -222,6 +257,9 @@ impl WorkGroup {
             WorkGroup::TaskList(tl) => {
                 tl.goto_definition(toolbox, id, params);
             }
+            WorkGroup::TreeIndex(ti) => {
+                ti.goto_definition(toolbox, params, id);
+            }
             _ => (),
         }
     }
@@ -232,7 +270,9 @@ impl WorkGroup {
             WorkGroup::Root(root) => {
                 root.code_action(toolbox.office, params, &mut ret);
             }
-            WorkGroup::Diff(diff) => (),
+            WorkGroup::BranchList(bl) => {
+                bl.code_action(toolbox.office, params, &mut ret);
+            }
 
             _ => (),
         }
@@ -303,6 +343,9 @@ impl WorkGroup {
             WorkGroup::TaskList(tl) => {
                 tl.semantic_token(&mut data);
             }
+            WorkGroup::TreeIndex(ti) => {
+                ti.semantic_token(&mut data);
+            }
             _ => (),
         }
         let st = SemanticTokensResult::Tokens(SemanticTokens {
@@ -332,8 +375,10 @@ pub enum WorkGroup {
     MergeConflict(MergeConflict),
     DiffIndex(DiffIndex),
     TaskList(TodoList),
-    BranchList(BranchList), //BranchInfo(BranchInfo)
-                            //TagInfo(TagInfo)
+    BranchList(BranchList),
+    TreeIndex(TreeIndex),
+    //BranchInfo(BranchInfo)
+    //TagInfo(TagInfo)
 }
 
 pub struct Root {
@@ -346,6 +391,7 @@ pub struct Root {
     commits: Container<Oid>,
     view: Container<RootView>,
     mode: RootMode,
+    //url: Uri,
 }
 
 pub struct Branch {
@@ -388,9 +434,30 @@ impl Remote {
 
 #[derive(PartialEq, Debug, Serialize, Deserialize)]
 pub enum RootMode {
-    Dashboard,
+    Dashboard(bool),
     CommitInput,
     TagInput { oid: usize },
+    RemoteInput,
+    BranchInput,
+}
+
+impl RootMode {
+    const SPACE: char = ' ';
+    const TAB: char = '\t';
+
+    fn get(&mut self) -> char {
+        match self {
+            RootMode::Dashboard(b) => {
+                *b = !*b;
+                if *b {
+                    Self::SPACE
+                } else {
+                    Self::TAB
+                }
+            },
+            _ => Self::SPACE
+        }
+    }
 }
 
 enum RootView {
@@ -419,7 +486,7 @@ impl Root {
             tag: Container::new(),
             commits: Container::new(),
             view: Container::new(),
-            mode: RootMode::Dashboard,
+            mode: RootMode::Dashboard(true),
         }
     }
 
@@ -503,32 +570,8 @@ impl Root {
         });
     }
 
-    fn fill_status_new(&mut self, office: &Office) {
-        self.status.inner_mut().clear();
-        let root = office.repo.workdir().unwrap();
-        let walker = ignore::WalkBuilder::new(root).build();
-        for entry in walker {
-            entry.map(|entry| {
-                if entry.file_type().unwrap().is_dir() {
-                    return;
-                }
-
-                if entry.file_name() == "ma.md" {
-                    return;
-                }
-                let path = entry.path().strip_prefix(root).unwrap();
-                office.repo.status_file(path).map(|status| {
-                    self.status.push((path.to_path_buf(), status));
-                });
-            });
-        }
-    }
     pub fn fill_status(&mut self, office: &Office) {
-        //self.fill_status_new(office);
-        //return;
         self.status.inner_mut().clear();
-        //office.repo.status_file(path)
-
         office
             .repo
             .statuses(Some(
@@ -619,15 +662,34 @@ impl Root {
         });
     }
 
-    pub fn refresh(&self, url: Uri, lsp_conn: &Sender<Kind<Message, MaAction>>) {
-        lsp_conn.send(Kind::Other(MaAction::FillContent {
+    pub fn refresh(&mut self, url: Uri, lsp_conn: &Sender<Kind<Message, MaAction>>) {
+        let mut wf = HashMap::new();
+        let mut content = self.format();
+        content.push(self.mode.get());
+        wf.insert(
             url,
-            content: self.format(),
-            range: Range {
-                start: Position::new(0, 0),
-                end: Position::new(1000, 0),
+            vec![TextEdit {
+                new_text: content,
+                range: Range {
+                    start: Position::new(0, 0),
+                    end: Position::new(1000, 0),
+                },
+            }],
+        );
+        let we = ApplyWorkspaceEditParams {
+            label: None,
+            edit: WorkspaceEdit {
+                changes: Some(wf),
+                ..Default::default()
             },
-        }));
+        };
+        Connection::combo_req(
+            [
+                (ApplyWorkspaceEdit::METHOD, to_value(we).unwrap_or_default()),
+                //(InlayHintRefreshRequest::METHOD, to_value(()).unwrap()),
+            ],
+            lsp_conn,
+        );
     }
 }
 
@@ -830,7 +892,7 @@ impl Root {
             RootMode::CommitInput => {
                 ret.push(create_inlay_hint(0, 0, "Waiting for commit message"));
             }
-            RootMode::Dashboard => {
+            RootMode::Dashboard(_) => {
                 for i in start_line..end_line {
                     self.view.get(i as usize).map(|view| match view {
                         RootView::LineBreak => (),
@@ -908,20 +970,19 @@ impl Root {
                         RootView::TagLabel => (),
                         RootView::TagMember(member) => {
                             let tag = &self.tag[member];
-                            let find = office
-                                .repo
-                                .find_tag(
-                                    office
-                                        .repo
-                                        .refname_to_id(&format!("refs/tags/{tag}"))
-                                        .unwrap(),
-                                )
-                                .unwrap();
-                            ret.push(create_inlay_hint(i, 0, "  "));
-                            if let Ok(Some(message)) = find.message() {
-                                let content = format!(" * {}", message.trim_end());
-                                ret.push(create_inlay_hint(i, tag.len() as u32, content));
-                            }
+                            let find = office.repo.find_tag(
+                                office
+                                    .repo
+                                    .refname_to_id(&format!("refs/tags/{tag}"))
+                                    .unwrap(),
+                            );
+                            find.map(|find| {
+                                ret.push(create_inlay_hint(i, 0, "  "));
+                                if let Ok(Some(message)) = find.message() {
+                                    let content = format!(" * {}", message.trim_end());
+                                    ret.push(create_inlay_hint(i, tag.len() as u32, content));
+                                }
+                            });
                         }
                         RootView::StatusLabel => (),
                         RootView::StatusMember(member) => {
@@ -979,6 +1040,13 @@ impl Root {
             RootMode::TagInput { .. } => {
                 ret.push(create_inlay_hint(0, 0, "Tag name: "));
                 ret.push(create_inlay_hint(1, 0, "Tag message: "));
+            }
+            RootMode::RemoteInput => {
+                ret.push(create_inlay_hint(0, 0, "Remote name: "));
+                ret.push(create_inlay_hint(1, 0, "Remote url: "));
+            }
+            RootMode::BranchInput => {
+                ret.push(create_inlay_hint(0, 0, "Insert branch name: "));
             }
         }
     }
@@ -1068,7 +1136,7 @@ impl Root {
         ret: &mut CodeActionResponse,
     ) {
         match &self.mode {
-            RootMode::Dashboard => match &self.view[params.range.start.line as usize] {
+            RootMode::Dashboard(_) => match &self.view[params.range.start.line as usize] {
                 RootView::LineBreak => (),
                 RootView::HeadFile => {
                     ret.push(CodeActionOrCommand::Command(Command {
@@ -1081,6 +1149,11 @@ impl Root {
                     }));
                 }
                 RootView::HeadLabel => (),
+                // []:: Branch Extravaganza
+                // li:: Delete
+                //  +:: Add mechanism to delete a branch, duh!
+                // li:: Rename
+                //  +:: Add mechanism to rename a branch, duh!
                 RootView::BranchMember(member) => {
                     let branch = &self.branch[member];
                     ret.push(CodeActionOrCommand::Command(Command {
@@ -1122,7 +1195,21 @@ impl Root {
                         command: MaAction::COMMAND.into(),
                         arguments: Some(vec),
                     }));
+                    ret.push(CodeActionOrCommand::Command(Command {
+                        title: "Add new remote".into(),
+                        command: MaAction::COMMAND.into(),
+                        arguments: app::Command::ChangeRootMode {
+                            uri: params.text_document.uri,
+                            mode: RootMode::RemoteInput,
+                        }
+                        .into(),
+                    }));
                 }
+                // []:: Remote Extravaganza!
+                // li:: Remove
+                //  +:: Add a way to remove a chosen remote
+                // li:: Mutate
+                //  +:: A way to change it's name or url it point to!
                 RootView::RemoteMember(member) => {
                     let remote = &self.remote[member];
                     ret.push(CodeActionOrCommand::Command(Command {
@@ -1138,6 +1225,13 @@ impl Root {
                     //return;
                 }
                 RootView::TagLabel => (),
+
+                // []:: Tag Extravaganza
+                // li:: Remove
+                //  +:: Add a way to remove a tag!
+                // li :: Mutate
+                // +:: Add a way to change tag name
+                // +:: or description or commit it points to
                 RootView::TagMember(member) => {
                     let tag = &self.tag[member];
                     for (remote_id, remote) in self.remote.inner().iter().enumerate() {
@@ -1152,6 +1246,15 @@ impl Root {
                             .into(),
                         }));
                     }
+                    ret.push(CodeActionOrCommand::Command(Command {
+                        title: format!("Delete {tag}"),
+                        command: MaAction::COMMAND.into(),
+                        arguments: app::Command::RemoveTag {
+                            uri: params.text_document.uri,
+                            tag_id: *member,
+                        }
+                        .into(),
+                    }));
                 }
                 RootView::StatusLabel => {
                     ret.push(CodeActionOrCommand::Command(Command {
@@ -1220,8 +1323,18 @@ impl Root {
                         title: "Add tag".into(),
                         command: MaAction::COMMAND.into(),
                         arguments: app::Command::ChangeRootMode {
-                            uri: params.text_document.uri,
+                            uri: params.text_document.uri.clone(),
                             mode: RootMode::TagInput { oid: *member },
+                        }
+                        .into(),
+                    }));
+
+                    ret.push(CodeActionOrCommand::Command(Command {
+                        title: "Open snapshot".into(),
+                        command: MaAction::COMMAND.into(),
+                        arguments: app::Command::OpenTree {
+                            uri: params.text_document.uri,
+                            oid_id: *member,
                         }
                         .into(),
                     }));
@@ -1233,12 +1346,24 @@ impl Root {
                     command: MaAction::COMMAND.into(),
                     arguments: app::Command::ChangeRootMode {
                         uri: params.text_document.uri,
-                        mode: RootMode::Dashboard,
+                        mode: RootMode::Dashboard(true),
                     }
                     .into(),
                 }));
             }
-            RootMode::TagInput { oid } => (),
+            RootMode::TagInput { .. } => {
+                ret.push(CodeActionOrCommand::Command(Command {
+                    title: "Cancel tagging".into(),
+                    command: MaAction::COMMAND.into(),
+                    arguments: app::Command::ChangeRootMode {
+                        uri: params.text_document.uri,
+                        mode: RootMode::Dashboard(true),
+                    }
+                    .into(),
+                }));
+            }
+            RootMode::RemoteInput => todo!(),
+            RootMode::BranchInput => todo!(),
         }
     }
 }
@@ -1337,7 +1462,7 @@ impl WorkGroup {
                 // Nasty shit going on here, you need to send this action so the reload happen
                 root.refresh(url, toolbox.lsp_conn);
             }
-            WorkGroup::Diff(diff) => todo!(),
+            WorkGroup::Diff(diff) => (),
 
             _ => (),
         }
@@ -1463,20 +1588,19 @@ impl WorkGroup {
                 if index.has_conflicts() {
                     //index.conflicts();
                     let url = MergeConflict::build(index, (&ours, &theirs, &ancestor), &toolbox);
-                    toolbox.lsp_conn.send(Kind::Main(
-                        lsp_server::Request {
-                            id: RequestId::from(1),
-                            method: ShowDocument::METHOD.into(),
-                            params: to_value(ShowDocumentParams {
+                    Connection::combo_req(
+                        [(
+                            ShowDocument::METHOD,
+                            to_value(ShowDocumentParams {
                                 uri: url,
                                 external: None,
                                 take_focus: Some(true),
                                 selection: None,
                             })
                             .unwrap(),
-                        }
-                        .into(),
-                    ));
+                        )],
+                        toolbox.lsp_conn,
+                    );
                     //toolbox.lsp_conn.send(Kind::Main())
                     return;
                 }
@@ -1532,27 +1656,21 @@ impl WorkGroup {
             WorkGroup::Root(root) => {
                 root.mode = root_mode;
                 match &root.mode {
-                    RootMode::Dashboard => {
+                    RootMode::Dashboard(_) => {
                         //root.mode = ro
                         toolbox.lsp_conn.send(Kind::Other(MaAction::Command {
                             command: app::Command::Reload { uri },
                         }));
                         return;
                     }
-                    RootMode::CommitInput => {
+                    RootMode::CommitInput | RootMode::TagInput { .. } | RootMode::RemoteInput => {
                         toolbox.lsp_conn.send(Kind::Other(MaAction::FillContent {
                             url: uri,
                             content: "\n\n".into(),
                             range: Range::new(Position::new(0, 0), Position::new(1000, 0)),
                         }));
                     }
-                    RootMode::TagInput { .. } => {
-                        toolbox.lsp_conn.send(Kind::Other(MaAction::FillContent {
-                            url: uri,
-                            content: "\n\n".into(),
-                            range: Range::new(Position::new(0, 0), Position::new(1000, 0)),
-                        }));
-                    }
+                    RootMode::BranchInput => (),
                 }
             }
             WorkGroup::Diff(diff) => (),
@@ -1585,6 +1703,70 @@ impl WorkGroup {
             _ => (),
         }
     }
+
+    pub fn remove_tag(&mut self, tag_id: usize, uri: Uri, toolbox: ToolBox) {
+        match self {
+            WorkGroup::Root(root) => {
+                let tag = &root.tag[tag_id];
+                if let Err(tag_delete) = toolbox.office.repo.tag_delete(tag) {
+                    eprintln!("{}", tag_delete.to_string());
+                    return;
+                }
+                toolbox.lsp_conn.send(Kind::Other(MaAction::Command {
+                    command: app::Command::Reload { uri },
+                }));
+            }
+            _ => (),
+        }
+    }
+
+    pub fn open_tree(&mut self, oid_id: usize, toolbox: ToolBox) {
+        let oid = match self {
+            WorkGroup::Root(root) => root.commits[oid_id],
+            WorkGroup::BranchList(branch) => branch.commit[oid_id],
+            _ => return,
+        };
+
+        let ti = match TreeIndex::new(oid, &toolbox.office) {
+            Some(ti) => ti,
+            None => return,
+        };
+        let location = toolbox
+            .office
+            .repo
+            .path()
+            .to_path_buf()
+            .join(App::NAME)
+            .join(oid.to_string())
+            .join(TreeIndex::NAME);
+        //eprintln!("{location}");
+        fs::create_dir_all(&location.parent().unwrap());
+        if let Err(e) = fs::write(&location, ti.format()) {
+            eprintln!("{}", e.to_string());
+        }
+        let url = name_to_url(&location).unwrap();
+        toolbox
+            .lsp_conn
+            .send(Kind::Other(MaAction::RegisterWorkgroup {
+                key: url.clone(),
+                workgroup: WorkGroup::TreeIndex(ti),
+                office_id: toolbox.office.o_id,
+            }));
+        Connection::combo_req(
+            [(
+                ShowDocument::METHOD,
+                to_value(ShowDocumentParams {
+                    uri: url,
+                    external: None,
+                    take_focus: Some(true),
+                    selection: None,
+                })
+                .unwrap(),
+            )],
+            toolbox.lsp_conn,
+        );
+        //toolbox.lsp_conn.send(K))
+    }
 }
 
 pub struct Diff {
@@ -1592,7 +1774,7 @@ pub struct Diff {
     pub diff_file: Container<PathBuf>,
     pub diff_dir: PathBuf,
     pub oid: Oid,
-    pub parent_oid: Option<Oid>,
+    pub parent_oid: Oid,
 }
 
 pub type Length = usize;
@@ -1608,7 +1790,9 @@ pub enum DiffView {
         date: Length,
     },
     MessageLine(Length),
-    OldFile(PathBuf),
+    OldFile {
+        from_file: usize,
+    },
     //    old: Option<PathBuf>,
     //},
     NewFile {
@@ -1630,7 +1814,9 @@ pub enum DiffView {
         //content: Length,
     },
     OldLine {
-        content: Length,
+        //content: Length,
+        line: u32,
+        from_diff_file: usize,
     },
 }
 
@@ -1645,7 +1831,7 @@ impl Diff {
             diff_file: Container::new(),
             diff_dir: Self::build_commit_dir(office, oid),
             oid,
-            parent_oid: None,
+            parent_oid: Oid::ZERO_SHA1,
         }
     }
 
@@ -1729,7 +1915,7 @@ impl Diff {
                 let parent_tree = office.repo.find_commit(parent_oid).unwrap().tree().ok();
                 format.push_str(&format!("- {}\n", parent_oid.to_string()));
                 diff_group.view.push(DiffView::Parent { oid: parent_oid });
-                diff_group.parent_oid = Some(parent_oid);
+                diff_group.parent_oid = parent_oid;
                 format.push_str(&format!("+ {}\n", commit.id().to_string()));
                 diff_group.view.push(DiffView::Current { oid: commit.id() });
 
@@ -1773,7 +1959,9 @@ impl Diff {
         let mut old_file_id = Oid::ZERO_SHA1;
         let mut from_file = 0usize;
         let mut hunk_id = (0u32, 0u32);
-        let mut hunk_line = 0u32;
+        let mut new_line = 0u32;
+        let mut old_line = 0u32;
+
         diff.print(git2::DiffFormat::Patch, |delta, hunk, line| {
             let new_file = delta.new_file();
             let old_file = delta.old_file();
@@ -1793,7 +1981,8 @@ impl Diff {
                         format.push_str(&content);
                     }
                     (Some(old), None) => {
-                        view.push(DiffView::OldFile(old.to_path_buf()));
+                        from_file = diff_file.add(old.to_path_buf());
+                        view.push(DiffView::OldFile { from_file });
                         view.push(DiffView::LineBreak);
                         let content = format!("--- {}\n+++ /dev/null\n", old.to_string_lossy());
                         format.push_str(&content);
@@ -1801,7 +1990,7 @@ impl Diff {
                     (Some(old), Some(new)) => {
                         from_file = diff_file.add(new.to_path_buf());
 
-                        view.push(DiffView::OldFile(old.to_path_buf()));
+                        view.push(DiffView::OldFile { from_file });
                         view.push(DiffView::NewFile { from_file });
                         let content = format!(
                             "--- {}\n+++ {}\n",
@@ -1813,12 +2002,13 @@ impl Diff {
                     _ => (),
                 }
             }
-
+            // @SUBJECT
             match hunk {
                 Some(hunk) if hunk_id != (hunk.new_start(), hunk.old_start()) => {
                     //let a = hunk.header() == hunk.header();
                     hunk_id = (hunk.new_start(), hunk.old_start());
-                    hunk_line = hunk.new_start() - 1;
+                    new_line = hunk.new_start() - 1;
+                    old_line = hunk.old_start() - 1;
                     let header = format!(
                         "@@ -{},{} +{},{} @@\n",
                         hunk.old_start(),
@@ -1833,27 +2023,42 @@ impl Diff {
                     format.push_str(&header);
                 }
                 Some(_) => match line.origin() {
-                    ' ' | '+' => {
+                    ' ' => {
                         view.push(DiffView::HunkLine {
                             from_diff_file: from_file,
-                            line: hunk_line,
+                            line: new_line,
                         });
                         format.push_str(&format!(
                             "{} {}",
                             line.origin(),
                             String::from_utf8_lossy(line.content())
                         ));
-                        hunk_line += 1;
+                        new_line += 1;
+                        old_line += 1;
+                    }
+                    '+' => {
+                        view.push(DiffView::HunkLine {
+                            from_diff_file: from_file,
+                            line: new_line,
+                        });
+                        format.push_str(&format!(
+                            "{} {}",
+                            line.origin(),
+                            String::from_utf8_lossy(line.content())
+                        ));
+                        new_line += 1;
                     }
                     '-' => {
                         view.push(DiffView::OldLine {
-                            content: line.content().len(),
+                            from_diff_file: from_file,
+                            line: old_line, //content: line.content().len(),
                         });
                         format.push_str(&format!(
                             "{} {}",
                             line.origin(),
                             String::from_utf8_lossy(line.content())
                         ));
+                        old_line += 1;
                     }
                     _ => {}
                 },
@@ -1888,7 +2093,7 @@ impl Diff {
                 DiffView::Author { username, email } => (),
                 DiffView::Date { date } => (),
                 DiffView::MessageLine(_) => (),
-                DiffView::OldFile(path_buf) => (),
+                DiffView::OldFile { .. } => (),
                 DiffView::NewFile { from_file } => (),
                 DiffView::HunkHeader { from_file, length } => {
                     ret.push(create_inlay_hint(
@@ -1903,7 +2108,10 @@ impl Diff {
                     from_diff_file,
                     line,
                 } => (),
-                DiffView::OldLine { content } => (),
+                DiffView::OldLine {
+                    from_diff_file,
+                    line,
+                } => (),
             }
         }
     }
@@ -1918,17 +2126,17 @@ impl Diff {
             DiffView::Author { username, email } => (),
             DiffView::Date { date } => (),
             DiffView::MessageLine(_) => (),
-            DiffView::OldFile(path_buf) => {
+            DiffView::OldFile { from_file } => {
                 let old_file = match Self::build_old_file(
                     toolbox.office,
-                    path_buf,
-                    self.parent_oid.unwrap(),
+                    &self.diff_file[from_file],
+                    self.parent_oid,
                 ) {
                     Some(old_file) => old_file,
                     None => return,
                 };
-                let location =
-                    Self::build_commit_dir(toolbox.office, self.parent_oid.unwrap()).join(path_buf);
+                let location = Self::build_commit_dir(toolbox.office, self.parent_oid)
+                    .join(&self.diff_file[from_file]);
                 fs::create_dir_all(location.parent().unwrap());
                 fs::write(&location, old_file);
                 let response = GotoDefinitionResponse::Scalar(Location::new(
@@ -2003,7 +2211,31 @@ impl Diff {
                     .into(),
                 ));
             }
-            DiffView::OldLine { content } => (),
+            DiffView::OldLine {
+                from_diff_file,
+                line,
+            } => {
+                let path = &self.diff_file[from_diff_file];
+                let content = match Self::build_old_file(toolbox.office, path, self.parent_oid) {
+                    Some(content) => content,
+                    None => return,
+                };
+                let location = self.write_old_file(&content, path);
+                let response = GotoDefinitionResponse::Scalar(Location::new(
+                    name_to_url(&location).unwrap(),
+                    Range {
+                        start: Position::new(*line, params.position.character),
+                        ..Default::default()
+                    },
+                ));
+                toolbox.lsp_conn.send(Kind::Main(
+                    Response {
+                        id,
+                        response_result: Ok(to_value(response).unwrap()),
+                    }
+                    .into(),
+                ));
+            }
         }
     }
 }
@@ -2228,6 +2460,7 @@ impl DiffIndex {
         let mut new_line = 0u32;
         let mut old_line = 0u32;
         let mut current_delta = PathBuf::new();
+        // @REFERENCE
         diff.print(git2::DiffFormat::Patch, |delta, hunk, line| {
             let new_file = delta.new_file();
             let old_file = delta.old_file();
@@ -2577,15 +2810,18 @@ impl DiffIndex {
                                 if !*active {
                                     current_line_token = line as u32;
                                     let delta = current_line_token - prev_line_token;
-                                    ret.push(create_semantic_token(delta, 0u32, *length as u32, SemanticTokenList::COMMENT));
-                                    prev_line_token = current_line_token;     
-                                } 
+                                    ret.push(create_semantic_token(
+                                        delta,
+                                        0u32,
+                                        *length as u32,
+                                        SemanticTokenList::COMMENT,
+                                    ));
+                                    prev_line_token = current_line_token;
+                                }
                             }
-                            None => {
-                            }
+                            None => {}
                         },
-                        None => {
-                        }
+                        None => {}
                     }
                 }
                 IndexView::NewLine {
@@ -2815,10 +3051,148 @@ impl BranchList {
             }
         }
     }
+
+    fn code_action(&self, office: &Office, params: CodeActionParams, ret: &mut CodeActionResponse) {
+        let line = params.range.start.line as usize;
+        match &self.view[line] {
+            BranchView::LineBreak => (),
+            BranchView::Header => (),
+            BranchView::CommitHeader {
+                oid,
+                commiter,
+                email,
+                date,
+            } => {
+                ret.push(CodeActionOrCommand::Command(Command {
+                    title: "Open snapshot".into(),
+                    command: MaAction::COMMAND.into(),
+                    arguments: app::Command::OpenTree {
+                        uri: params.text_document.uri,
+                        oid_id: *oid,
+                    }
+                    .into(),
+                }));
+            }
+            BranchView::MessageLine { from_oid, length } => (),
+        }
+    }
+}
+
+pub struct TreeIndex {
+    oid: Oid,
+    path: Container<PathBuf>,
+    //view: Container<()>
+}
+
+impl TreeIndex {
+    pub const NAME: &str = "tree.md";
+
+    fn new(oid: Oid, office: &Office) -> Option<Self> {
+        let commit = match office.repo.find_commit(oid) {
+            Ok(commit) => commit,
+            Err(_) => return None,
+        };
+        let mut path = Container::new();
+        let tree = commit.tree().unwrap();
+        tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
+            if entry.kind() == Some(git2::ObjectType::Blob) {
+                let p = format!("{}{}", root, entry.name().unwrap());
+                path.push(PathBuf::from(p));
+            }
+            0
+        });
+        Some(Self { oid, path })
+    }
+
+    fn format(&self) -> String {
+        let mut format = String::new();
+        for path in self.path.inner() {
+            format.push_str(&format!("{}\n", path.to_string_lossy()));
+        }
+        //eprintln!("{format}");
+        format
+    }
+}
+
+impl TreeIndex {
+    fn goto_definition(&self, toolbox: ToolBox, params: GotoDefinitionParams, id: RequestId) {
+        let path = match self
+            .path
+            .get(params.text_document_position_params.position.line as usize)
+        {
+            Some(path) => path,
+            None => return,
+        };
+        let content = match Diff::build_old_file(toolbox.office, path, self.oid) {
+            Some(content) => content,
+            None => return,
+        };
+        let location = toolbox
+            .office
+            .repo
+            .path()
+            .join(App::NAME)
+            .join(self.oid.to_string())
+            .join(path);
+        fs::create_dir_all(location.parent().unwrap());
+        fs::write(&location, content);
+
+        let response = GotoDefinitionResponse::Scalar(Location::new(
+            name_to_url(&location).unwrap(),
+            Range {
+                start: Position::new(0, 0),
+                ..Default::default()
+            },
+        ));
+        toolbox.lsp_conn.send(Kind::Main(
+            Response {
+                id,
+                response_result: Ok(to_value(response).unwrap()),
+            }
+            .into(),
+        ));
+        //toolbox.lsp_conn.send(Kind::Main(()))
+    }
+
+    fn semantic_token(&self, ret: &mut Vec<SemanticToken>) {
+        let mut current_line_token = 0u32;
+        let mut prev_line_token = 0u32;
+        for (line, path) in self.path.inner().iter().enumerate() {
+            current_line_token = line as u32;
+            let delta = current_line_token - prev_line_token;
+            ret.push(create_semantic_token(
+                delta,
+                0u32,
+                path.to_string_lossy().len() as u32,
+                SemanticTokenList::TYPE,
+            ));
+            //let mut current_char_token = 0u32;
+            //let mut prev_char_token = 0u32;
+            //let mut iter = path.iter().peekable();
+            //let mut delta_start = 0u32;
+            //let prev_len = 0u32;
+            //while let Some(shard) = iter.next() {
+            //    let length = shard.len() as u32;
+            //    if !iter.peek().is_none() {
+            //        ret.push(create_semantic_token(delta, delta_start, length, SemanticTokenList::FUNCTION));
+            //        delta_start += length;
+            //        //prev_len = length;
+            //        //delta_start += 1;
+            //        //ret.push(create_semantic_token(delta, delta_start, 1u32, SemanticTokenList::KEYWORD));
+            //        //delta_start += 1;
+            //    } else {
+            //        ret.push(create_semantic_token(delta, delta_start, length, SemanticTokenList::TYPE));
+            //    }
+            //prev_char_token = current_char_token;
+            //}
+            prev_line_token = current_line_token;
+        }
+    }
 }
 
 pub struct TodoList {
     root: PathBuf,
+    //searcher: Searcher,
     pub todo: Container<Todo>,
     pub view: Container<TodoView>,
 }
@@ -2826,13 +3200,14 @@ pub struct TodoList {
 pub enum TodoView {
     LineBreak,
     Header,
-    Item(usize, usize)
+    Item(usize, usize),
 }
 
 impl TodoList {
     pub fn new(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
+            //searcher,
             todo: Container::new(),
             view: Container::new(),
         }
@@ -2850,15 +3225,14 @@ impl TodoList {
         format.push_str(&self.root.to_string_lossy());
         self.view.push(TodoView::Header);
 
-        format.push_str("\n\n");
-        self.view.push(TodoView::LineBreak);
+        format.push_str("\n");
+        //self.view.push(TodoView::LineBreak);
 
         let walker = ignore::WalkBuilder::new(&self.root).build();
-
         let mut searcher = SearcherBuilder::new()
             .binary_detection(BinaryDetection::quit(b'\x00'))
             .build();
-        let matcher = RegexMatcher::new(Todo::NEEDLE).unwrap(); 
+        let matcher = RegexMatcher::new(Todo::NEEDLE).unwrap();
         for entry in walker {
             entry.map(|entry| {
                 if entry.file_type().unwrap().is_dir() {
@@ -2879,16 +3253,31 @@ impl TodoList {
                 }
             });
         }
+
         for (todo_idx, todo) in self.todo.inner().iter().enumerate() {
             for (line_idx, line_kind) in todo.lines.inner().iter().enumerate() {
-                self.view.push(TodoView::Item(todo_idx, line_idx));
                 match line_kind {
-                    LineKind::List { content,.. } | LineKind::Title { content, .. } | LineKind::Desc { content, .. } => {
+                    LineKind::List { content, .. } | LineKind::Desc { content, .. } => {
+                        self.view.push(TodoView::Item(todo_idx, line_idx));
+
                         format.push_str(&format!("{content}\n"));
                     }
-                    LineKind::Anchor { location } => {
-                        format.push_str(&format!("{}\n", location.to_string_lossy()));
-                    },
+                    LineKind::Title { content, .. } | LineKind::Issue { content, .. } => {
+                        format.push_str("\n");
+                        self.view.push(TodoView::LineBreak);
+
+                        self.view.push(TodoView::Item(todo_idx, line_idx));
+                        format.push_str(&format!("{content}\n"));
+                        //self.view.push(TodoView::Item((), ()));
+                    }
+                    LineKind::Anchor { location, needle } => {
+                        self.view.push(TodoView::Item(todo_idx, line_idx));
+                        if let Some(needle) = needle {
+                            format.push_str(&format!("{}:{needle}\n", location.to_string_lossy()));
+                        } else {
+                            format.push_str(&format!("{}\n", location.to_string_lossy()));
+                        }
+                    }
                 }
             }
         }
@@ -2897,7 +3286,7 @@ impl TodoList {
 }
 
 impl TodoList {
-    fn goto_definition(&self, toolbox: ToolBox, id: RequestId, params: GotoDefinitionParams) {
+    fn goto_definition(&mut self, toolbox: ToolBox, id: RequestId, params: GotoDefinitionParams) {
         let line = params.text_document_position_params.position.line;
         let (from_todo, from_line) = match self.view[line as usize] {
             TodoView::LineBreak => return,
@@ -2909,32 +3298,53 @@ impl TodoList {
         match &todo.lines[from_line] {
             LineKind::List { content, line }
             | LineKind::Title { content, line }
+            | LineKind::Issue { content, line }
             | LineKind::Desc { content, line } => {
-                let response = GotoDefinitionResponse::Scalar(Location::new(
-                    name_to_url(&toolbox.office.repo.workdir().unwrap().join(&todo.path)).unwrap(),
-                    Range {
-                        start: Position::new(*line, 0),
-                        ..Default::default()
-                    },
-                ));
-                toolbox.lsp_conn.send(Kind::Main(
-                    Response {
-                        id,
-                        response_result: Ok(to_value(response).unwrap()),
-                    }
-                    .into(),
-                ));
-            }
+                //eprintln!("{}", &toolbox.office.repo.workdir().unwrap().join(&todo.path).to_string_lossy());
 
-            LineKind::Anchor { location } => {
-                name_to_url(&toolbox.office.repo.workdir().unwrap().join(location)).map(|url| {
+                name_to_url(&toolbox.office.repo.workdir().unwrap().join(&todo.path)).map(|uri| {
                     let response = GotoDefinitionResponse::Scalar(Location::new(
-                        url,
+                        uri,
                         Range {
-                            start: Position::new(0, 0),
+                            start: Position::new(*line, 0),
                             ..Default::default()
                         },
                     ));
+                    toolbox.lsp_conn.send(Kind::Main(
+                        Response {
+                            id,
+                            response_result: Ok(to_value(response).unwrap()),
+                        }
+                        .into(),
+                    ));
+                });
+            }
+
+            LineKind::Anchor { location, needle } => {
+                let abs_path = toolbox.office.repo.workdir().unwrap().join(location);
+                let mut searcher = SearcherBuilder::new()
+                    .binary_detection(BinaryDetection::quit(b'\x00'))
+                    .build();
+                name_to_url(&abs_path).map(|url| {
+                    let response = match needle {
+                        Some(needle) => {
+                            let matcher = RegexMatcher::new(needle).unwrap();
+                            let mut anchor = Anchor {
+                                url,
+                                response: None,
+                            };
+                            searcher.search_path(&matcher, &self.root.join(location), &mut anchor);
+                            anchor.response
+                        }
+                        None => Some(GotoDefinitionResponse::Scalar(Location::new(
+                            url,
+                            Range {
+                                start: Position::new(line, 0),
+                                ..Default::default()
+                            },
+                        ))),
+                    };
+
                     toolbox.lsp_conn.send(Kind::Main(
                         Response {
                             id,
@@ -2986,12 +3396,20 @@ impl TodoList {
                         SemanticTokenList::NUMBER,
                     ));
                 }
-                LineKind::Anchor { location } => {
+                LineKind::Anchor { location, .. } => {
                     ret.push(create_semantic_token(
                         delta,
                         0u32,
                         location.to_string_lossy().len() as u32,
-                        SemanticTokenList::KEYWORD,
+                        SemanticTokenList::NAMESPACE,
+                    ));
+                }
+                LineKind::Issue { content, line } => {
+                    ret.push(create_semantic_token(
+                        delta,
+                        0u32,
+                        content.len() as u32,
+                        SemanticTokenList::STRUCT,
                     ));
                 }
             }
@@ -3001,22 +3419,26 @@ impl TodoList {
 
     fn inlay_hint(&self, (start_line, end_line): (u32, u32), ret: &mut Vec<InlayHint>) {
         let mut list_count = 0;
+        let mut label_inside_list = 0;
+        const DESC_GUTTER: [&str; 2] = ["   ", "     "];
         for line in start_line..end_line {
-            let (from_todo, from_line) = match &self.view[line as usize]{
-                TodoView::LineBreak => continue,
-                TodoView::Header => continue,
+            let (from_todo, from_line) = match &self.view[line as usize] {
+                TodoView::LineBreak => {
+                    //ret.push(create_inlay_hint(line, 0, "││"));
+                    continue;
+                }
+                TodoView::Header => {
+                    ret.push(create_inlay_hint(line, 0, "[] "));
+                    continue;
+                }
                 TodoView::Item(from, line) => (from, line),
-            }; 
-            let todo = &self.todo[from_todo];
-            let line_kind = &todo.lines[from_line]; 
-            let label = if *from_line == todo.lines.inner().len() - 1 {
-                "│└ "
-            } else {
-                "││ "
             };
+            let todo = &self.todo[from_todo];
+            let line_kind = &todo.lines[from_line];
             match line_kind {
                 LineKind::Title { content, .. } => {
                     list_count = 0;
+                    label_inside_list = 0;
                     ret.push(create_inlay_hint(line, 0, "[] "));
                     ret.push(create_inlay_hint(
                         line,
@@ -3024,15 +3446,26 @@ impl TodoList {
                         format!(" * {}", todo.path.to_string_lossy()),
                     ));
                 }
+                LineKind::Issue { content, .. } => {
+                    list_count = 0;
+                    label_inside_list = 0;
+                    ret.push(create_inlay_hint(line, 0, "!! "));
+                    ret.push(create_inlay_hint(
+                        line,
+                        content.len() as u32,
+                        format!(" * {}", todo.path.to_string_lossy()),
+                    ));
+                }
                 LineKind::Desc { .. } => {
-                    ret.push(create_inlay_hint(line, 0, label));
+                    ret.push(create_inlay_hint(line, 0, DESC_GUTTER[label_inside_list]));
                 }
                 LineKind::List { .. } => {
                     list_count += 1;
-                    ret.push(create_inlay_hint(line, 0, format!("{label}{list_count} ")));
+                    label_inside_list = 1;
+                    ret.push(create_inlay_hint(line, 0, format!("   {list_count} ")));
                 }
-                LineKind::Anchor { location } => {
-                    ret.push(create_inlay_hint(line, 0, label));
+                LineKind::Anchor { location, needle } => {
+                    ret.push(create_inlay_hint(line, 0, "   "));
                 }
             }
         }
@@ -3044,21 +3477,48 @@ pub struct Todo {
     lines: Container<LineKind>,
 }
 
+struct TodoBuilder {
+    path: PathBuf,
+    path_id: usize,
+}
+
 pub enum LineKind {
-    Title { content: String, line: u32 },
-    Desc { content: String, line: u32 },
-    List { content: String, line: u32 },
-    Anchor { location: PathBuf },
+    Title {
+        content: String,
+        line: u32,
+    },
+    Issue {
+        content: String,
+        line: u32,
+    },
+    Desc {
+        content: String,
+        line: u32,
+    },
+    List {
+        content: String,
+        line: u32,
+    },
+    Anchor {
+        location: PathBuf,
+        needle: Option<String>,
+    },
+}
+
+pub struct Anchor {
+    url: Uri,
+    response: Option<GotoDefinitionResponse>,
 }
 
 impl Todo {
-    //pub const NEEDLE: &str = r#"\[\]::|\[\] ::|""::|"" ::"#;
-    pub const NEEDLE: &str = r#"(\[\]|\|\|)\s*:"#;
-    const TITLE: &str = "[]";
-    const DESC: &str = "||";
-    const DELIMITER: &str = ":";
+    pub const NEEDLE: &str = r#"(\[\]|\+|li|a|!!)\s*::"#;
+    const TAG_TITLE: &str = "[]";
+    const TAG_ISSUE: &str = "!!";
+    const TAG_DESC: &str = "+";
     const TAG_LIST: &str = "li";
     const TAG_ANCHOR: &str = "a";
+    const DELIMITER: &str = "::";
+
     pub fn new(path: &Path) -> Self {
         Self {
             path: path.to_path_buf(),
@@ -3080,50 +3540,93 @@ impl Sink for Todo {
         mat: &grep::searcher::SinkMatch<'_>,
     ) -> Result<bool, Self::Error> {
         let line = String::from_utf8_lossy(mat.bytes());
-
         let (prefix, content) = line.split_once(Self::DELIMITER).unwrap();
         let kind = prefix.trim();
         let line = mat.line_number().unwrap() as u32 - 1;
         match kind {
-            _ if kind.contains(Self::TITLE) => {
+            _ if kind.contains(Self::TAG_TITLE) => {
                 self.lines.push(LineKind::Title {
                     content: content.trim().to_string(),
                     line,
                 });
             }
-            _ if kind.contains(Self::DESC) => {
-                let clean = content.trim();
-                match clean.split_once(Self::DELIMITER) {
-                    Some((tag, payload)) => match tag {
-                        Self::TAG_ANCHOR => {
-                            self.lines.push(LineKind::Anchor {
-                                location: PathBuf::from(payload.trim()),
-                            });
-                        }
-                        Self::TAG_LIST => {
-                            self.lines.push(LineKind::List {
-                                content: payload.trim().to_string(),
-                                line,
-                            });
-                        }
-                        _ => {
-                            self.lines.push(LineKind::Desc {
-                                content: clean.to_string(),
-                                line,
-                            });
-                        }
-                    },
-                    None => {
-                        self.lines.push(LineKind::Desc {
-                            content: clean.to_string(),
-                            line,
-                        });
-                    }
-                }
+            _ if kind.contains(Self::TAG_ISSUE) => {
+                self.lines.push(LineKind::Issue {
+                    content: content.trim().to_string(),
+                    line,
+                });
+            }
+            _ if kind.contains(Self::TAG_DESC) => {
+                self.lines.push(LineKind::Desc {
+                    content: content.trim().to_string(),
+                    line,
+                });
+            }
+            _ if kind.contains(Self::TAG_LIST) => {
+                self.lines.push(LineKind::List {
+                    content: content.trim().to_string(),
+                    line,
+                });
+            }
+            _ if kind.contains(Self::TAG_ANCHOR) => {
+                //let needle = None;
+                let (location, needle) = match content.split_once(":") {
+                    Some((path, needle)) => (
+                        PathBuf::from(path.trim().to_string()),
+                        Some(needle.trim().to_string()),
+                    ),
+                    None => (PathBuf::from(content.trim()), None),
+                };
+                self.lines.push(LineKind::Anchor { location, needle });
             }
             _ => (),
         }
 
+        Ok(true)
+    }
+}
+
+impl Sink for Anchor {
+    type Error = io::Error;
+
+    fn matched(
+        &mut self,
+        _searcher: &Searcher,
+        mat: &grep::searcher::SinkMatch<'_>,
+    ) -> Result<bool, Self::Error> {
+        let line = (mat.line_number().unwrap() - 1) as u32;
+        match &mut self.response {
+            Some(GotoDefinitionResponse::Scalar(location)) => {
+                let mut array = vec![location.clone()];
+                array.push(Location {
+                    uri: self.url.clone(),
+                    range: Range {
+                        start: Position::new(line, 0),
+                        end: Position::default(),
+                    },
+                });
+                self.response = Some(GotoDefinitionResponse::Array(array));
+            }
+            Some(GotoDefinitionResponse::Array(array)) => {
+                array.push(Location {
+                    uri: self.url.clone(),
+                    range: Range {
+                        start: Position::new(line, 0),
+                        end: Position::default(),
+                    },
+                });
+            }
+            Some(GotoDefinitionResponse::Link(link)) => (),
+            None => {
+                self.response = Some(GotoDefinitionResponse::Scalar(Location {
+                    uri: self.url.clone(),
+                    range: Range {
+                        start: Position::new(line, 0),
+                        end: Position::default(),
+                    },
+                }));
+            }
+        }
         Ok(true)
     }
 }

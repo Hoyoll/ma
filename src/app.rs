@@ -9,15 +9,19 @@ use grep::{
 use lsp_server::{Message, RequestId};
 use lsp_types::{
     ApplyWorkspaceEditParams, CodeActionParams, CodeActionProviderCapability, DiagnosticOptions,
-    DiagnosticServerCapabilities, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
-    DocumentFilter, ExecuteCommandOptions, ExecuteCommandParams, GotoDefinitionParams, HoverParams,
-    HoverProviderCapability, InlayHintParams, OneOf, Position, Range, SaveOptions,
-    SemanticTokenType, SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams,
-    SemanticTokensRegistrationOptions, SemanticTokensServerCapabilities, ServerCapabilities,
-    ShowDocumentParams, StaticRegistrationOptions, TextDocumentRegistrationOptions,
-    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
-    TextDocumentSyncSaveOptions, TextEdit, Uri, WorkDoneProgressOptions, WorkspaceEdit,
-    notification::{DidChangeTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification},
+    DiagnosticServerCapabilities, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams, DocumentFilter, ExecuteCommandOptions, ExecuteCommandParams,
+    GotoDefinitionParams, HoverParams, HoverProviderCapability, InlayHintParams, OneOf, Position,
+    Range, SaveOptions, SemanticTokenType, SemanticTokensFullOptions, SemanticTokensOptions,
+    SemanticTokensParams, SemanticTokensRegistrationOptions, SemanticTokensServerCapabilities,
+    ServerCapabilities, ShowDocumentParams, StaticRegistrationOptions,
+    TextDocumentRegistrationOptions, TextDocumentSyncCapability, TextDocumentSyncKind,
+    TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit, Uri, WorkDoneProgressOptions,
+    WorkspaceEdit,
+    notification::{
+        DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
+        Notification,
+    },
     request::{
         ApplyWorkspaceEdit, CodeActionRequest, ExecuteCommand, GotoDefinition, HoverRequest,
         InlayHintRequest, Request, SemanticTokensFullRequest, ShowDocument,
@@ -27,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_value, to_value};
 
 use crate::{
-    lsp::Kind,
+    lsp::{Connection, Kind},
     util::{self, Container, name_to_url},
     workgroup::{Diff, DiffView, Root, RootMode, Todo, TodoList, ToolBox, WorkGroup},
 };
@@ -171,6 +175,9 @@ pub enum MaAction {
         workgroup: WorkGroup,
         office_id: OfficeId,
     },
+    DeleteWorkgroup {
+        key: Uri,
+    },
     //Insert {url: Uri, content: String},
     OpenDiff {
         uri: Uri,
@@ -251,6 +258,14 @@ pub enum Command {
         uri: Uri,
         branch_id: usize,
     }, //PushAll { uri: Uri },
+    RemoveTag {
+        uri: Uri,
+        tag_id: usize,
+    },
+    OpenTree {
+        uri: Uri,
+        oid_id: usize,
+    },
 }
 
 impl Command {
@@ -446,6 +461,23 @@ impl App {
                     },
                 );
             }
+            DidCloseTextDocument::METHOD => {
+                serde_json::from_value(notification.params).map(
+                    |params: DidCloseTextDocumentParams| {
+                        if let Some((wg, office_id)) =
+                            self.work_group.get_mut(&params.text_document.uri)
+                        {
+                            wg.did_close(
+                                ToolBox {
+                                    office: &mut self.office[office_id],
+                                    lsp_conn: &self.lsp_conn,
+                                },
+                                params,
+                            );
+                        }
+                    },
+                );
+            }
             _ => (),
         }
     }
@@ -459,16 +491,39 @@ impl App {
                         let candidate = path.parent().unwrap().strip_prefix("/").unwrap();
                         let mut office = match Repository::open(candidate) {
                             Ok(repo) => Office::new(repo),
-                            Err(_) => return,
+                            Err(e) => {
+                                eprintln!("repo not found! {}", e.to_string());
+                                return;
+                            }
                         };
+                        let old_ma = office.repo.path().join(Self::NAME);
+                        fs::create_dir_all(&old_ma);
+                        let ma = old_ma.join("ma.md");
+                        let anchor_path = name_to_url(&ma).unwrap();
+
                         let mut root = Root::new();
                         root.fill_root(&mut office);
                         root.build_view();
                         let office_id = self.office.add(office);
                         self.office[office_id].o_id = office_id;
-                        root.refresh(anchor_path.clone(), &self.lsp_conn);
+                        fs::write(&ma, root.format());
                         self.work_group
-                            .insert(anchor_path, (WorkGroup::Root(root), office_id));
+                            .insert(anchor_path.clone(), (WorkGroup::Root(root), office_id));
+
+                        Connection::combo_req(
+                            [(
+                                ShowDocument::METHOD,
+                                to_value(ShowDocumentParams {
+                                    uri: anchor_path,
+                                    external: None,
+                                    take_focus: Some(true),
+                                    selection: None,
+                                })
+                                .unwrap_or_default(),
+                            )],
+                            &self.lsp_conn,
+                        );
+                        //root.refresh(anchor_path.clone(), &self.lsp_conn);
                     }
                     Some("todo.md") => {
                         let root = path.parent().unwrap().strip_prefix("/").unwrap();
@@ -476,21 +531,35 @@ impl App {
                             Ok(repo) => Office::new(repo),
                             Err(_) => return,
                         };
+                        let old_ma = office.repo.path().join(Self::NAME);
+                        //eprintln!("")
+                        let todo = old_ma.join("todo.md");
+                        //fs::remove_file(&old_ma);
+                        fs::create_dir_all(&old_ma);
+                        let anchor_path = name_to_url(&todo).unwrap();
+
                         let office_id = self.office.add(office);
                         self.office[office_id].o_id = office_id;
                         //let walker = ignore::WalkBuilder::new(root).build();
                         let mut list = TodoList::new(root);
                         let format = list.build();
+                        fs::write(&todo, format);
                         self.work_group
                             .insert(anchor_path.clone(), (WorkGroup::TaskList(list), office_id));
-                        self.lsp_conn.send(Kind::Other(MaAction::FillContent {
-                            url: anchor_path,
-                            content: format,
-                            range: Range {
-                                start: Position::new(0, 0),
-                                end: Position::new(1000, 0),
-                            },
-                        }));
+
+                        Connection::combo_req(
+                            [(
+                                ShowDocument::METHOD,
+                                to_value(ShowDocumentParams {
+                                    uri: anchor_path,
+                                    external: None,
+                                    take_focus: Some(true),
+                                    selection: None,
+                                })
+                                .unwrap_or_default(),
+                            )],
+                            &self.lsp_conn,
+                        );
                     }
                     Some("issue.md") => {}
                     _ => (),
@@ -581,6 +650,9 @@ impl App {
                 office_id,
             } => {
                 self.work_group.insert(key, (workgroup, office_id));
+            }
+            MaAction::DeleteWorkgroup { key } => {
+                self.work_group.remove(&key);
             }
         }
     }
@@ -686,6 +758,29 @@ impl App {
                         },
                         uri,
                         branch_id,
+                    );
+                }
+            }
+            Command::RemoveTag { uri, tag_id } => {
+                if let Some((wg, office_id)) = self.work_group.get_mut(&uri) {
+                    wg.remove_tag(
+                        tag_id,
+                        uri,
+                        ToolBox {
+                            office: &mut self.office[office_id],
+                            lsp_conn: &self.lsp_conn,
+                        },
+                    );
+                }
+            }
+            Command::OpenTree { uri, oid_id } => {
+                if let Some((wg, office_id)) = self.work_group.get_mut(&uri) {
+                    wg.open_tree(
+                        oid_id,
+                        ToolBox {
+                            office: &mut self.office[office_id],
+                            lsp_conn: &self.lsp_conn,
+                        },
                     );
                 }
             }
