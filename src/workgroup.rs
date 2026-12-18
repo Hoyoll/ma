@@ -9,12 +9,15 @@ use grep::{
 };
 use lsp_server::{Message, RequestId, Response};
 use lsp_types::{
-    CodeActionOrCommand, CodeActionParams, CodeActionResponse, Command, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, DidSaveTextDocumentParams, GotoDefinitionParams,
-    GotoDefinitionResponse, HoverParams, InlayHint, InlayHintParams, Location, Position, Range,
-    SemanticToken, SemanticTokens, SemanticTokensParams, SemanticTokensResult, ShowDocumentParams,
-    TextDocumentPositionParams, Uri,
-    request::{InlayHintRefreshRequest, Request, SemanticTokensRefresh, ShowDocument},
+    ApplyWorkspaceEditParams, CodeActionOrCommand, CodeActionParams, CodeActionResponse, Command,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    GotoDefinitionParams, GotoDefinitionResponse, HoverParams, InlayHint, InlayHintParams,
+    Location, Position, Range, SemanticToken, SemanticTokens, SemanticTokensParams,
+    SemanticTokensResult, ShowDocumentParams, TextDocumentPositionParams, TextEdit, Uri,
+    WorkspaceEdit,
+    request::{
+        ApplyWorkspaceEdit, InlayHintRefreshRequest, Request, SemanticTokensRefresh, ShowDocument,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::to_value;
@@ -38,7 +41,7 @@ impl WorkGroup {
     pub fn did_save(&mut self, toolbox: ToolBox, params: DidSaveTextDocumentParams) {
         match self {
             WorkGroup::Root(root) => match &mut root.mode {
-                RootMode::Dashboard => (),
+                RootMode::Dashboard(_) => (),
                 RootMode::CommitInput => {
                     let author = toolbox.office.repo.author_from_env().unwrap();
                     let committer = toolbox.office.repo.committer_from_env().unwrap();
@@ -128,7 +131,7 @@ impl WorkGroup {
                         toolbox.lsp_conn.send(Kind::Other(
                             app::Command::ChangeRootMode {
                                 uri: params.text_document.uri,
-                                mode: RootMode::Dashboard,
+                                mode: RootMode::Dashboard(true),
                             }
                             .into(),
                         ));
@@ -159,7 +162,7 @@ impl WorkGroup {
                         toolbox.lsp_conn.send(Kind::Other(MaAction::Command {
                             command: app::Command::ChangeRootMode {
                                 uri: params.text_document.uri,
-                                mode: RootMode::Dashboard,
+                                mode: RootMode::Dashboard(true),
                             },
                         }));
                     }
@@ -184,7 +187,7 @@ impl WorkGroup {
                     toolbox.lsp_conn.send(Kind::Other(MaAction::Command {
                         command: app::Command::ChangeRootMode {
                             uri: params.text_document.uri,
-                            mode: RootMode::Dashboard,
+                            mode: RootMode::Dashboard(true),
                         },
                     }));
                 }
@@ -431,11 +434,30 @@ impl Remote {
 
 #[derive(PartialEq, Debug, Serialize, Deserialize)]
 pub enum RootMode {
-    Dashboard,
+    Dashboard(bool),
     CommitInput,
     TagInput { oid: usize },
     RemoteInput,
     BranchInput,
+}
+
+impl RootMode {
+    const SPACE: char = ' ';
+    const TAB: char = '\t';
+
+    fn get(&mut self) -> char {
+        match self {
+            RootMode::Dashboard(b) => {
+                *b = !*b;
+                if *b {
+                    Self::SPACE
+                } else {
+                    Self::TAB
+                }
+            },
+            _ => Self::SPACE
+        }
+    }
 }
 
 enum RootView {
@@ -464,7 +486,7 @@ impl Root {
             tag: Container::new(),
             commits: Container::new(),
             view: Container::new(),
-            mode: RootMode::Dashboard,
+            mode: RootMode::Dashboard(true),
         }
     }
 
@@ -640,15 +662,34 @@ impl Root {
         });
     }
 
-    pub fn refresh(&self, url: Uri, lsp_conn: &Sender<Kind<Message, MaAction>>) {
-        lsp_conn.send(Kind::Other(MaAction::FillContent {
+    pub fn refresh(&mut self, url: Uri, lsp_conn: &Sender<Kind<Message, MaAction>>) {
+        let mut wf = HashMap::new();
+        let mut content = self.format();
+        content.push(self.mode.get());
+        wf.insert(
             url,
-            content: self.format(),
-            range: Range {
-                start: Position::new(0, 0),
-                end: Position::new(1000, 0),
+            vec![TextEdit {
+                new_text: content,
+                range: Range {
+                    start: Position::new(0, 0),
+                    end: Position::new(1000, 0),
+                },
+            }],
+        );
+        let we = ApplyWorkspaceEditParams {
+            label: None,
+            edit: WorkspaceEdit {
+                changes: Some(wf),
+                ..Default::default()
             },
-        }));
+        };
+        Connection::combo_req(
+            [
+                (ApplyWorkspaceEdit::METHOD, to_value(we).unwrap_or_default()),
+                //(InlayHintRefreshRequest::METHOD, to_value(()).unwrap()),
+            ],
+            lsp_conn,
+        );
     }
 }
 
@@ -851,7 +892,7 @@ impl Root {
             RootMode::CommitInput => {
                 ret.push(create_inlay_hint(0, 0, "Waiting for commit message"));
             }
-            RootMode::Dashboard => {
+            RootMode::Dashboard(_) => {
                 for i in start_line..end_line {
                     self.view.get(i as usize).map(|view| match view {
                         RootView::LineBreak => (),
@@ -929,20 +970,19 @@ impl Root {
                         RootView::TagLabel => (),
                         RootView::TagMember(member) => {
                             let tag = &self.tag[member];
-                            let find = office
-                                .repo
-                                .find_tag(
-                                    office
-                                        .repo
-                                        .refname_to_id(&format!("refs/tags/{tag}"))
-                                        .unwrap(),
-                                )
-                                .unwrap();
-                            ret.push(create_inlay_hint(i, 0, "  "));
-                            if let Ok(Some(message)) = find.message() {
-                                let content = format!(" * {}", message.trim_end());
-                                ret.push(create_inlay_hint(i, tag.len() as u32, content));
-                            }
+                            let find = office.repo.find_tag(
+                                office
+                                    .repo
+                                    .refname_to_id(&format!("refs/tags/{tag}"))
+                                    .unwrap(),
+                            );
+                            find.map(|find| {
+                                ret.push(create_inlay_hint(i, 0, "  "));
+                                if let Ok(Some(message)) = find.message() {
+                                    let content = format!(" * {}", message.trim_end());
+                                    ret.push(create_inlay_hint(i, tag.len() as u32, content));
+                                }
+                            });
                         }
                         RootView::StatusLabel => (),
                         RootView::StatusMember(member) => {
@@ -1096,7 +1136,7 @@ impl Root {
         ret: &mut CodeActionResponse,
     ) {
         match &self.mode {
-            RootMode::Dashboard => match &self.view[params.range.start.line as usize] {
+            RootMode::Dashboard(_) => match &self.view[params.range.start.line as usize] {
                 RootView::LineBreak => (),
                 RootView::HeadFile => {
                     ret.push(CodeActionOrCommand::Command(Command {
@@ -1306,7 +1346,7 @@ impl Root {
                     command: MaAction::COMMAND.into(),
                     arguments: app::Command::ChangeRootMode {
                         uri: params.text_document.uri,
-                        mode: RootMode::Dashboard,
+                        mode: RootMode::Dashboard(true),
                     }
                     .into(),
                 }));
@@ -1317,7 +1357,7 @@ impl Root {
                     command: MaAction::COMMAND.into(),
                     arguments: app::Command::ChangeRootMode {
                         uri: params.text_document.uri,
-                        mode: RootMode::Dashboard,
+                        mode: RootMode::Dashboard(true),
                     }
                     .into(),
                 }));
@@ -1616,7 +1656,7 @@ impl WorkGroup {
             WorkGroup::Root(root) => {
                 root.mode = root_mode;
                 match &root.mode {
-                    RootMode::Dashboard => {
+                    RootMode::Dashboard(_) => {
                         //root.mode = ro
                         toolbox.lsp_conn.send(Kind::Other(MaAction::Command {
                             command: app::Command::Reload { uri },
@@ -1701,7 +1741,7 @@ impl WorkGroup {
             .join(TreeIndex::NAME);
         //eprintln!("{location}");
         fs::create_dir_all(&location.parent().unwrap());
-        if let Err(e) = fs::write(&location, ti.format()) {
+        if let Err(e) = fs::write(&location, ti.format()) {
             eprintln!("{}", e.to_string());
         }
         let url = name_to_url(&location).unwrap();
@@ -3117,12 +3157,17 @@ impl TreeIndex {
     fn semantic_token(&self, ret: &mut Vec<SemanticToken>) {
         let mut current_line_token = 0u32;
         let mut prev_line_token = 0u32;
-        for (line,path ) in self.path.inner().iter().enumerate() {
+        for (line, path) in self.path.inner().iter().enumerate() {
             current_line_token = line as u32;
-            let delta = current_line_token - prev_line_token;         
-            ret.push(create_semantic_token(delta, 0u32, path.to_string_lossy().len() as u32, SemanticTokenList::TYPE));
+            let delta = current_line_token - prev_line_token;
+            ret.push(create_semantic_token(
+                delta,
+                0u32,
+                path.to_string_lossy().len() as u32,
+                SemanticTokenList::TYPE,
+            ));
             //let mut current_char_token = 0u32;
-            //let mut prev_char_token = 0u32; 
+            //let mut prev_char_token = 0u32;
             //let mut iter = path.iter().peekable();
             //let mut delta_start = 0u32;
             //let prev_len = 0u32;
@@ -3134,11 +3179,11 @@ impl TreeIndex {
             //        //prev_len = length;
             //        //delta_start += 1;
             //        //ret.push(create_semantic_token(delta, delta_start, 1u32, SemanticTokenList::KEYWORD));
-            //        //delta_start += 1;    
+            //        //delta_start += 1;
             //    } else {
             //        ret.push(create_semantic_token(delta, delta_start, length, SemanticTokenList::TYPE));
             //    }
-                //prev_char_token = current_char_token;
+            //prev_char_token = current_char_token;
             //}
             prev_line_token = current_line_token;
         }
